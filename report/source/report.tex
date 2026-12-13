@@ -1,0 +1,501 @@
+\documentclass[10pt,letterpaper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=0.8in,top=0.9in,bottom=0.82in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{siunitx}
+\usepackage{caption}
+\usepackage{xcolor}
+\usepackage{titlesec}
+\usepackage[hidelinks]{hyperref}
+\usepackage{fancyhdr}
+
+\captionsetup{font=small,labelfont=bf,skip=3pt}
+\captionsetup[table]{skip=2pt}
+\linespread{0.955}
+\setlength{\parskip}{0.6pt}
+\setlength{\abovecaptionskip}{4pt}
+\setlength{\belowcaptionskip}{1pt}
+\setlength{\textfloatsep}{9pt}
+\setlength{\intextsep}{8pt}
+
+\titleformat{\section}{\normalfont\large\bfseries}{\thesection.}{0.5em}{}
+\titleformat{\subsection}{\normalfont\normalsize\bfseries}{\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{8pt}{3pt}
+\titlespacing*{\subsection}{0pt}{6pt}{2pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small CS5491 Artificial Intelligence \textbar{} Final project report \textbar{} Group G004}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\newcommand{\arm}[1]{\texttt{#1}}
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries Prompt Design and Behavioral Screening for\\[2pt]
+FunSearch in Online Bin Packing}\\[7pt]
+{\normalsize Siyu YAN (72655804), Shiqi CHAI (72655287), Changbo XUE (72655693)}\\[3pt]
+{\small Code and frozen evidence: \url{https://github.com/joker0319/funsearch-bin-packing}}
+\end{center}
+\vspace{2pt}
+
+\noindent\textbf{Abstract.}
+FunSearch pairs a language model with an evaluator to search for heuristics as programs. We
+ask what two cheap modifications buy in a much smaller search: a prompt asking the model
+\emph{when} its rule would change a bin choice, and a behavioural screen that skips
+candidates whose decisions match an already-scored program on fixed probe states. Across
+3,120 model requests in two frozen studies, every group beat Best Fit on the search set and
+none beat it consistently on held-out data. The mechanism prompt quadrupled output tokens
+without improving packing. The screen removed 13\% of full evaluations and saved 44\% of
+local CPU in a controlled replay, but wall-clock time did not fall, because 59\% of a run is
+spent waiting for the model. We report these as negative results and analyse why search
+gains failed to transfer.
+
+\section{Motivation and problem}
+
+In online bin packing, items arrive one at a time and each placement is permanent: the
+algorithm sees the current item, the remaining capacity of every open bin, and nothing
+about the future. Best Fit (BF) places the item in the feasible bin with the least
+remaining space. That is a good rule on average, but it is myopic in a specific way. It
+values tight fits without regard to \emph{which} residual sizes it leaves behind, and a
+residual that is too small to be useful is wasted capacity.
+
+A short example makes the failure concrete. Suppose two bins have 40 and 55 units free and
+an item of size 25 arrives. BF takes the tighter bin and leaves residuals of 15 and 55. If
+the next two items have sizes 30 and 40, neither fits in the 15-unit gap, so a third bin
+must be opened. Placing the 25 in the second bin instead would have left residuals of 40
+and 30, which absorb both later items in two bins. The greedy choice was locally optimal
+and globally worse by one bin.
+
+This is the setting in which Romera-Paredes et al.\ \cite{funsearch} demonstrated FunSearch:
+a pre-trained language model proposes short programs, an evaluator scores them, and the
+best programs become parents for the next round. Their search improved on BF across the
+OR-Library benchmarks, using a large distributed search over many generations.
+
+Later work has pushed this direction further, evolving natural-language descriptions of
+heuristics alongside their code \cite{eoh} or adding verbal reflection to the search loop
+\cite{reevo}. We study a deliberately smaller regime, and ask what the two cheapest levers
+in such a pipeline are actually worth:
+
+\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+\item \textbf{Prompt design.} Does asking the model to state the condition under which its
+rule would change a bin choice, rather than simply asking for a new scoring function,
+produce better heuristics?
+\item \textbf{Behavioural screening.} FunSearch spends most of its compute evaluating
+candidates, and many proposed programs are behaviourally identical to one already scored.
+Can a short probe over a fixed set of states skip those evaluations without discarding
+rules that would have packed better?
+\end{enumerate}
+
+Both questions are about \emph{efficiency of the search loop}, not the search algorithm
+itself. We hold the loop fixed and vary only these two factors in a $2\times2$ design. BF
+is the reference because it is the standard online baseline \cite{binpacking} and the one
+FunSearch improved on, so the gap between our results and theirs measures how much of the
+effect depends on scale.
+
+\section{Method}
+
+\subsection{The search loop}
+
+We implemented a small, self-contained FunSearch-style loop in Python (3,741 lines,
+standard library only, 8 test modules). It is an independent implementation of the
+published idea \cite{funsearch}, not a reproduction of the distributed system. One
+\emph{search step} is one request to the model for a single candidate rule.
+
+A candidate is a function \texttt{priority(item, bins)} returning one score per feasible
+bin. The highest score wins; ties go to the earliest opened feasible bin; a new bin opens
+only when no existing bin fits. The evaluator runs the rule over every search sequence and
+records the integer bin count per sequence; a rule's score is its mean bin count, lower
+being better.
+
+The database holds four islands, each grouping records by their full vector of per-sequence
+bin counts, so behaviourally identical programs form one cluster. Each step picks an island
+uniformly at random and draws two parents: a cluster with probability proportional to
+$\exp(-(\mu-\mu_{\min})/T)$ at $T=1$, then a member with a preference for shorter code.
+Every 50 steps the two worst islands are reset from the best program of a surviving island.
+Both parents, with their measured search scores, appear in the prompt. The database is
+seeded with First Fit and Best Fit.
+
+\subsection{The $2\times2$ design}
+
+\begin{table}[t]
+\centering
+\caption{Experimental design. One factor is the prompt, the other is the behavioural screen.}
+\vspace{2pt}
+\begin{tabular}{@{}clll@{}}
+\toprule
+Group & Prompt & Behavioural screen & Purpose \\
+\midrule
+\arm{A} & Basic & Off & Baseline loop \\
+\arm{B} & Mechanism & Off & Isolates the effect of the prompt \\
+\arm{C} & Basic & On & Isolates the effect of the screen \\
+\arm{D} & Mechanism & On & Both interventions together \\
+\bottomrule
+\end{tabular}
+\label{tab:design}
+\end{table}
+
+Table~\ref{tab:design} gives the design. Every group ran with seeds 101, 202 and 303. The
+main comparison froze 60 steps per group and seed (720 requests) before any generation. A
+separate exploratory study froze 200 steps per group and seed (2,400 requests) and stopped
+at validation. Both protocols were frozen and checksummed before the first request, so the
+budget could not be extended in response to results.
+
+\subsection{Prompt design}
+
+Both prompts show the same parents and their search-set scores, and share a system message
+describing the task and the permitted language. The basic prompt ends with ``Return only
+the Python function in one code block.''
+
+The mechanism prompt (\texttt{mechanism\_v3}) asks for a short strategy statement before
+the code, and adds three constraints aimed at the failure modes we expected from a small
+model in this setting:
+
+\begin{itemize}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+\item It names three mechanisms to explore (piecewise preference over post-placement
+residuals, preference over the distribution of feasible residuals, conditional trade-off
+between tight filling and preserving a useful residual), while stating these are
+suggestions, not guaranteed improvements.
+\item It rules out the two transformations that provably cannot change behaviour: a score
+strictly decreasing in residual capacity preserves BF's ranking, and adding an
+item-dependent constant to every score leaves the ranking unchanged. Small models produce
+such variants constantly, and each one costs a full evaluation.
+\item It requires a stated condition under which the ranking can differ from BF, and asks
+the model to treat its own quality claims as hypotheses.
+\end{itemize}
+
+The prompt never requests private step-by-step reasoning, and never exposes validation,
+test, probe or audit information. Only search-set scores reach a prompt.
+
+\subsection{Behavioural screening}
+
+The screen answers one question cheaply: does this candidate choose the same bins as a
+program already scored? It uses 128 probe states drawn from the development split, never
+from search or validation, and records the candidate's chosen bin index on each, giving a
+fingerprint of 128 integers.
+
+The screen is two-stage. The first 32 states form a prefix; only if that prefix matches a
+stored representative are the remaining 96 computed. A candidate whose full fingerprint
+matches a stored representative is \emph{skipped}: it inherits the representative's score
+and never enters the database as a measured program. Two safeguards keep the screen from
+silently discarding good rules:
+
+\begin{itemize}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+\item \textbf{Best Fit protection.} A candidate matching BF on all 128 probes is always
+evaluated in full. BF is the strongest baseline, so rules that mimic it on the probes are
+exactly the case where a skip would be most costly.
+\item \textbf{Random audit.} Any other complete match is evaluated in full with probability
+0.1, drawn independently of parent selection. If the audit finds different placements or
+bin counts, that fingerprint is disabled for the rest of the run.
+\end{itemize}
+
+A finite probe set cannot establish equivalence, so the screen is a heuristic for
+behavioural identity and the audit exists to measure how often it is wrong.
+
+\subsection{Data, selection and the held-out policy}
+
+Each synthetic sequence has 500 item sizes drawn uniformly from 20 to 80 with bin capacity
+100. We generated disjoint splits and verified non-overlap by hashing capacity plus ordered
+items: 10 development sequences (probe source), 30 search, 10 validation, 30 synthetic test,
+and the 20 OR3 instances \cite{orlib} from the upstream FunSearch notebook. Test and OR3 are
+never loaded during search.
+
+Selection within a run is fixed in advance: the five best candidates by search score
+compete on the validation split, with ties broken by lower search score, then shorter code,
+then source hash. The selected rule is scored once on the held-out splits.
+
+\subsection{Why this method, and where it stops being appropriate}
+
+The method fits the question because both interventions vary independently of the loop, and
+bin counts give an exact, noise-free objective. A $2\times2$ design with three seeds per cell
+is the smallest arrangement that separates a prompt effect from a screen effect and shows
+whether they interact, and freezing the protocol before generation removes the most obvious
+way to fool ourselves at a small budget. The boundaries are equally clear: three seeds cannot
+support a significance claim, so we report effect sizes and per-seed spreads rather than
+$p$-values; one model (\texttt{deepseek-flash}, thinking disabled, temperature 0.8) means
+nothing generalises to other models; and a 60-to-200 step budget is far below the original
+FunSearch search, so a null result here is evidence about \emph{this} regime, not about
+FunSearch.
+
+\section{Results}
+
+\subsection{Search improves in every run, but by very little}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.88\textwidth]{fig_convergence.pdf}
+\caption{Running best search score over the 200-step study, one panel per group. Every
+curve starts at Best Fit (265.300), because BF seeds the database. All twelve runs improve,
+and the largest total improvement is 0.167 bins out of 265, or 0.06\%. The mechanism prompt
+(\arm{B}, \arm{D}) reaches its best score later and no lower than the basic prompt.}
+\label{fig:conv}
+\end{figure}
+
+Figure~\ref{fig:conv} shows the running best search score for all twelve 200-step runs.
+First Fit scores 269.500 on the search set and BF 265.300, so the range the search explores
+is about four bins wide. Every run improves on BF, the largest by 0.167 bins per sequence.
+Table~\ref{tab:main} gives the per-group means.
+
+\begin{table}[t]
+\centering
+\caption{Per-group means over three seeds. Search and validation are mean bins per
+sequence, lower is better. OR3 is total bins minus BF over 20 held-out instances. Cost and
+latency are totals over the three seeds of the 200-step study.}
+\vspace{2pt}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{60-step} & \multicolumn{2}{c}{200-step} & \multicolumn{1}{c}{OR3} &
+\multicolumn{2}{c}{200-step cost} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){7-8}
+Group & Search & Valid. & Search & Valid. & $\Delta$ vs BF & Out tok/req & CNY \\
+\midrule
+\arm{A} & 265.278 & 267.700 & 265.178 & 267.700 & $+1.00 \pm 1.73$ & 44 & 1.03 \\
+\arm{B} & 265.211 & 267.700 & 265.144 & 267.700 & $-5.67 \pm 9.81$ & 180 & 2.15 \\
+\arm{C} & 265.300 & 267.700 & 265.167 & 267.700 & $\phantom{+}0.00 \pm 0.00$ & 49 & 1.08 \\
+\arm{D} & 265.200 & 267.700 & 265.200 & 267.633 & $+3.67 \pm 7.02$ & 167 & 2.07 \\
+\midrule
+\multicolumn{8}{@{}l@{}}{\small Reference: FF 269.500 on search; BF 265.300 on search,
+267.700 on validation, 4,240 bins on OR3.} \\
+\bottomrule
+\end{tabular}
+\label{tab:main}
+\end{table}
+
+In the 60-step study all twelve selected rules tied BF exactly at 267.700 on validation.
+The 200-step study produced the only validation gain in the project: two \arm{D} runs
+reached 267.600, each saving one bin on the same validation sequence while matching BF on
+the other nine.
+
+\subsection{Extra budget moved the search score but not the selected rule}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.90\textwidth]{fig_gap.pdf}
+\caption{Within each 200-step run, the gain from step 60 to step 200 on the search set and
+on the validation set. Solid bars are search gains, hatched bars are validation gains. Nine
+of twelve runs improved on search; one improved on validation. The search set is
+30 sequences of 500 items; one saved bin on one validation sequence is 0.1 bins per
+sequence.}
+\label{fig:gap}
+\end{figure}
+
+Because each 200-step run contains its own 60-step prefix, we can ask what the extra 140
+requests bought without confounding by seed. Figure~\ref{fig:gap} is the central result of
+this project: the search score improved in 9 of 12 runs, the selected rule improved in 1
+and tied in 11.
+
+The one improvement is instructive. \arm{D}/101 found its selected rule at step 70, and
+\arm{D}/202 had already found its rule at step 26, before the 60-step mark. Both rules
+choose the same bins as BF on all 128 probes, so BF protection sent both to full
+evaluation, the safeguard working as designed. The gain is one bin on one validation
+sequence, which with three seeds is not evidence that the mechanism prompt helps.
+
+\subsection{Held-out benchmarks show no consistent gain}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.90\textwidth]{fig_or3.pdf}
+\caption{Left: total bins over the 20 held-out OR3 instances, relative to Best Fit, for
+every sealed 60-step winner. Right: per-instance differences for the two extreme runs.
+\arm{B}/101 gains on six instances and loses on none; \arm{D}/202 loses on eight and gains
+on one.}
+\label{fig:or3}
+\end{figure}
+
+We froze the 60-step selections before scoring the synthetic test set and the 20 OR3
+instances. BF used 7,991 synthetic bins and 4,240 OR3 bins; \arm{B}/101 saved 8 and 17 bins
+respectively, the largest gain we observed anywhere. Figure~\ref{fig:or3} shows why that
+number is not a win: \arm{B}/101 is one of three seeds and the other two tie BF exactly,
+giving a group mean of $-5.67$ with a standard deviation of $9.81$, larger than the mean.
+\arm{D}/202 went the other way with 11 extra bins. On \texttt{u500\_06} its first different
+choice came at item 9, of size 30: BF chose a bin with 59 units free, \arm{D}/202 one with
+74, and the runs ended at 217 and 220 bins. One early divergence decides a 500-item
+sequence.
+
+\subsection{The mechanism prompt costs four times the tokens for no packing gain}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.90\textwidth]{fig_cost.pdf}
+\caption{What the mechanism prompt costs in the 200-step study, summed over three seeds.
+Output tokens per request rise from about 45 to about 170, model wait roughly doubles, and
+token cost roughly doubles. The packing outcome (Table~\ref{tab:main}) is unchanged.}
+\label{fig:cost}
+\end{figure}
+
+The strategy statement is not free. Figure~\ref{fig:cost} shows the price: about four times
+the output tokens per request, twice the time waiting for the model, and twice the token
+cost. Across both studies the mechanism groups cost CNY 2.62 against CNY 1.34 for the basic
+groups, with no measurable difference in packing. Under a fixed cost ceiling the mechanism
+prompt buys roughly half as many candidate rules; the extra tokens went into prose, not into
+better rules.
+
+\subsection{What the screen saved, and what the audits found}
+
+\begin{table}[t]
+\centering
+\caption{Work in the 200-step study, totalled over three seeds. Screening skipped 82
+proposed rules in \arm{C} and 34 in \arm{D}. Time includes probe setup, screening, audits
+and validation.}
+\vspace{2pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Group & Full evaluations & Skipped & Audits & Audit mismatches & Mean time/run (s) \\
+\midrule
+\arm{A} & 508 & 0 & 0 & 0 & 302.6 \\
+\arm{B} & 541 & 0 & 0 & 0 & 585.1 \\
+\arm{C} & 382 & 82 & 8 & 2 & 274.4 \\
+\arm{D} & 515 & 34 & 3 & 1 & 578.1 \\
+\bottomrule
+\end{tabular}
+\label{tab:screen}
+\end{table}
+
+Table~\ref{tab:screen} reports the screening work: \arm{C} attempted 126 fewer full
+evaluations than \arm{A}, \arm{D} 26 fewer than \arm{B}. The audits found real
+differences. Two of eight audits in \arm{C} and one of three in \arm{D} disagreed with
+their representative, and those three rules used seven more bins on the affected sequences.
+The single audit in the 60-step study also disagreed. A matching fingerprint on 128 probes
+therefore does not establish identical behaviour, which is why the audit and the
+disable-on-mismatch rule exist.
+
+Screening did not reduce wall-clock time: \arm{D} attempted 26 fewer evaluations than
+\arm{B} yet spent about the same time per run. Per-phase timing explains it. Model
+generation is 59\% of a run, evaluation about 36\%, and the screen under 1\%, so removing
+evaluations removes a minority of the time.
+
+A controlled replay separates the two effects. Replaying the same 1,200 saved proposals
+from \arm{C} and \arm{D} under three policies, with no new model calls, gives:
+
+\begin{center}
+\vspace{2pt}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Screen & Evaluations & Skipped & Skips that beat their & Runs worse than \\
+ & attempted & & representative & no screen \\
+\midrule
+Off & 999 & 0 & 0 & 0 of 6 \\
+32 probes & 899 & 113 & 17 & 1 of 6 \\
+128 probes & 897 & 116 & 22 & 2 of 6 \\
+\bottomrule
+\end{tabular}
+\vspace{2pt}
+\end{center}
+
+With proposals held fixed, screening cut local CPU by 44\% (2,192\,s to 1,220\,s). It also
+discarded 17 to 22 proposals that would have beaten their representative, and lost the best
+search result in one or two of six runs. The trade is real in both directions, and a live
+search would compound it, because different survivors lead to different parents and so to
+different proposals.
+
+\section{Insights}
+
+\textbf{Search progress and rule quality decouple quickly.} Nine of twelve runs improved
+their search score between steps 60 and 200; one improved on validation. The search set has
+30 sequences, so a rule can improve its mean by packing one sequence slightly better without
+changing behaviour anywhere that matters, while the validation set has 10 sequences and the
+rule is chosen by a top-five competition that is itself noisy at this budget. Optimising the
+search score harder is not the same as finding a better rule.
+
+\textbf{Best Fit is a strong local optimum for this distribution.} The whole search explores
+about four bins per sequence between FF and BF, and the best rule we found beats BF by 0.167
+bins on search and 0.1 on validation. On OR3 the group means straddle zero with standard
+deviations larger than the means. Our search reliably rediscovers BF-equivalent behaviour and
+occasionally finds a one-bin improvement, which is what a small search should be expected to
+do against a well-tuned greedy rule.
+
+\textbf{The mechanism prompt is a cost, not an improvement, at this budget.} It was designed
+against an observable failure: models emitting order-preserving variants of BF that cannot
+change any decision. It did reduce that behaviour and produced coherent strategy statements,
+but it also quadrupled output tokens and doubled latency without improving packing in either
+study. Asking a model to articulate its mechanism and asking it to find a better mechanism
+are different requests, and only the second is the objective.
+
+\textbf{Screening saves the wrong resource.} The screen is cheap, under 1\% of a run, and
+removes about 13\% of full evaluations. But full evaluations are only about 36\% of wall
+time, so the saving is invisible end to end, while in a fixed-proposal replay the CPU saving
+is 44\% and unambiguous. With a hosted model the bottleneck is the API, and local-compute
+optimisations do not move it; a screen like this would matter far more where evaluation is
+expensive relative to generation, such as a simulator taking minutes per candidate.
+
+\textbf{Behavioural fingerprints need audits.} Three of the eleven audits in the 200-step
+study found a real difference, and those three rules used seven more bins than the rules they
+would have replaced. A fingerprint over 128 states is a necessary condition for equivalence,
+never a sufficient one, and BF protection is the more important safeguard: the rules that
+mimic the strongest baseline are exactly the ones most expensive to skip.
+
+\section{Limitations}
+
+Three seeds per cell is the binding constraint: every group-level comparison here has a
+spread across seeds comparable to the effect being measured, which is why we report per-seed
+values and standard deviations rather than tests. The \arm{B}/101 OR3 result of $-17$ bins is
+the largest effect we observed and the least reproducible. The budget is small, so we cannot
+distinguish ``this prompt does not help'' from ``this prompt does not help within 200
+steps''. One model, one item distribution and one probe set mean the screen's hit rate and
+audit mismatch rate are properties of that combination only. Finally, an earlier branch had
+evaluated the synthetic test set and OR3 before the protocols were frozen, so those two
+benchmarks are not fully held out with respect to the project's history, although they were
+never loaded during the frozen runs; the validation split is clean.
+
+\section{Conclusion and reproducibility}
+
+Across 3,120 requests in two frozen studies, every group improved on Best Fit on the search
+set, none improved on it consistently on held-out data, and the mechanism prompt's fourfold
+token cost bought nothing measurable in packing. Screening removed about 13\% of full
+evaluations and saved 44\% of local CPU in a controlled replay, but not wall-clock time,
+because the model API dominates the run. The lesson is about where to spend a small budget:
+extra tokens on strategy prose did not pay off, and extra search steps improved the search
+score far more often than the rule. The most valuable safeguards were the unglamorous ones:
+freezing the protocol before generation, protecting BF matches from the screen, and auditing
+a sample of skipped candidates.
+
+The repository holds the scorer, the frozen protocols with checksums, every fully evaluated
+candidate and the per-run results; its offline verifier rebuilds all 3,120 prompts from
+their recorded parents, checks each against the hash saved at generation, re-runs every audit
+and re-derives all 24 selections.
+
+\begin{thebibliography}{9}\scriptsize
+\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}\setlength{\topsep}{2pt}
+
+\bibitem{funsearch}
+B.~Romera-Paredes, M.~Barekatain, A.~Novikov, M.~Balog, M.~P.~Kumar, E.~Dupont,
+F.~J.~R.~Ruiz, J.~S.~Ellenberg, P.~Wang, O.~Fawzi, P.~Kohli, and A.~Fawzi.
+\newblock Mathematical discoveries from program search with large language models.
+\newblock \emph{Nature}, 625(7995):468--475, 2024.
+\newblock doi:10.1038/s41586-023-06924-6.
+
+\bibitem{binpacking}
+E.~G.~Coffman, Jr., M.~R.~Garey, and D.~S.~Johnson.
+\newblock Approximation algorithms for bin packing: a survey.
+\newblock In \emph{Approximation Algorithms for NP-Hard Problems}, edited by
+D.~S.~Hochbaum, pages 46--93. PWS Publishing, Boston, 1997.
+
+\bibitem{orlib}
+J.~E.~Beasley.
+\newblock OR-Library: distributing test problems by electronic mail.
+\newblock \emph{Journal of the Operational Research Society}, 41(11):1069--1072, 1990.
+\newblock doi:10.1057/jors.1990.166.
+
+\bibitem{eoh}
+F.~Liu, X.~Tong, M.~Yuan, X.~Lin, F.~Luo, Z.~Wang, Z.~Lu, and Q.~Zhang.
+\newblock Evolution of heuristics: towards efficient automatic algorithm design using
+large language model.
+\newblock In \emph{Proceedings of the 41st International Conference on Machine Learning},
+PMLR 235:32201--32223, 2024.
+
+\bibitem{reevo}
+H.~Ye, J.~Wang, Z.~Cao, F.~Berto, C.~Hua, H.~Kim, J.~Park, and G.~Song.
+\newblock ReEvo: large language models as hyper-heuristics with reflective evolution.
+\newblock In \emph{Advances in Neural Information Processing Systems}, 2024.
+
+\end{thebibliography}
+
+\end{document}
